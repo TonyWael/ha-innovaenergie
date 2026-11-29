@@ -1,7 +1,8 @@
 from __future__ import annotations
 
+import asyncio
 import logging
-from datetime import timedelta
+from datetime import UTC, date, datetime, timedelta
 from typing import Any
 
 import aiohttp
@@ -29,6 +30,19 @@ from .const import BASE_URL, CONF_EAN_ELECTRICITY, CONF_EAN_GAS, DOMAIN, SCAN_IN
 
 _LOGGER = logging.getLogger(__name__)
 
+# (statistic key, name, unit, unit class) for the Energy dashboard statistics
+_STATISTICS = (
+    ("electricity_consumption", "Innova Energie electricity consumption",
+     UnitOfEnergy.KILO_WATT_HOUR, EnergyConverter.UNIT_CLASS),
+    ("electricity_cost", "Innova Energie electricity cost", None, None),
+    ("gas_consumption", "Innova Energie gas consumption",
+     UnitOfVolume.CUBIC_METERS, VolumeConverter.UNIT_CLASS),
+    ("gas_cost", "Innova Energie gas cost", None, None),
+)
+HISTORY_HOURLY_DAYS = 60  # older history is imported with one value per day
+HISTORY_MAX_MONTHS = 240
+HISTORY_REQUEST_DELAY = 0.5  # seconds between history requests, to be gentle on the API
+
 _UA = (
     "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
     "AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.4 Safari/605.1.15"
@@ -55,6 +69,7 @@ class InnovaEnergieCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         self._tariff_gas_period_uuid: str | None = None
         self._session: aiohttp.ClientSession | None = None
         self._xsrf_token: str | None = None
+        self._history_running = False
 
     # ------------------------------------------------------------------ session
 
@@ -257,16 +272,7 @@ class InnovaEnergieCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             await self.authenticate()
 
         try:
-            # Determine latest date with available data
-            date_ranges = await self._get_with_reauth("/dashboard/chartdateranges/v2")
-            latest_date: str = (
-                date_ranges.get("USAGE", {})
-                .get("ELECTRICITY", {})
-                .get("DAY", {})
-                .get("maxDate", "")
-            )
-            if not latest_date:
-                raise UpdateFailed("Could not determine latest available data date")
+            latest_date = await self._fetch_latest_date()
 
             usage = await self._get_with_reauth(
                 f"/dashboard/usagechart?frequency=DAY&period={latest_date}"
@@ -314,22 +320,10 @@ class InnovaEnergieCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         elec_series: list[list] = (usage.get("series") or {}).get("electricity") or []
         gas_series: list[list] = (usage.get("series") or {}).get("gas") or []
 
-        cost_series = cost.get("series") or {}
-        for kind, series, unit, unit_class in (
-            ("electricity", elec_series, UnitOfEnergy.KILO_WATT_HOUR, EnergyConverter.UNIT_CLASS),
-            ("gas", gas_series, UnitOfVolume.CUBIC_METERS, VolumeConverter.UNIT_CLASS),
-        ):
-            await self._import_statistics(
-                f"{kind}_consumption", f"Innova Energie {kind} consumption",
-                series, unit, unit_class,
-            )
-            # Hourly costs have no timestamps; they align index-by-index with the usage series
-            hourly_cost = (cost_series.get(kind) or {}).get("total") or []
-            await self._import_statistics(
-                f"{kind}_cost", f"Innova Energie {kind} cost",
-                [[entry[0], value, *entry[2:]] for entry, value in zip(series, hourly_cost)],
-                None, None,
-            )
+        if not self._history_running:  # the history import also covers the latest day
+            points = _chart_points(usage, cost, latest_date)
+            for key, name, unit, unit_class in _STATISTICS:
+                await self._import_statistics(key, name, unit, unit_class, points[key])
 
         return {
             "date": latest_date,
@@ -366,24 +360,116 @@ class InnovaEnergieCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             "tariff_gas_eur_m3": _safe_float(gas_tariff_rates.get("tariffGas")),
         }
 
+    async def _fetch_latest_date(self) -> str:
+        """Return the latest complete day with data (YYYY-MM-DD); the API lags ~1 day."""
+        date_ranges = await self._get_with_reauth("/dashboard/chartdateranges/v2")
+        latest_date: str = (
+            date_ranges.get("USAGE", {})
+            .get("ELECTRICITY", {})
+            .get("DAY", {})
+            .get("maxDate", "")
+        )
+        if not latest_date:
+            raise UpdateFailed("Could not determine latest available data date")
+        return latest_date
+
+    async def _fetch_chart_points(self, frequency: str, period: str) -> dict[str, list[list]]:
+        usage = await self._get_with_reauth(
+            f"/dashboard/usagechart?frequency={frequency}&period={period}"
+        )
+        cost = await self._get_with_reauth(
+            f"/dashboard/costchart?frequency={frequency}&period={period}"
+        )
+        await asyncio.sleep(HISTORY_REQUEST_DELAY)
+        return _chart_points(usage, cost, period)
+
+    async def async_import_history(self) -> bool:
+        """Rebuild all statistics from the start of the available history.
+
+        Polls only add the latest day, so history before the first poll is missing.
+        Old months get one value per day (one MONTH request each), the last
+        HISTORY_HOURLY_DAYS days get hourly values. Statistics are cleared and rebuilt
+        because every row stores a running sum.
+        """
+        if self._history_running:
+            return False
+        self._history_running = True
+        try:
+            latest = date.fromisoformat(await self._fetch_latest_date())
+            hourly_start = latest - timedelta(days=HISTORY_HOURLY_DAYS - 1)
+            hourly_start_ms = _slot_ts(hourly_start.isoformat(), 0)
+
+            # Walk back month by month until a month has no usage (before the contract)
+            months: list[dict[str, list[list]]] = []
+            month = hourly_start.replace(day=1)
+            for _ in range(HISTORY_MAX_MONTHS):
+                try:
+                    chart = await self._fetch_chart_points("MONTH", month.strftime("%Y-%m"))
+                except (UpdateFailed, aiohttp.ClientError) as err:
+                    _LOGGER.debug("History stops before %s: %s", month, err)
+                    break
+                if not any(p[1] for key in ("electricity_consumption", "gas_consumption")
+                           for p in chart[key]):
+                    break
+                months.append(chart)
+                month = (month - timedelta(days=1)).replace(day=1)
+
+            points: dict[str, list[list]] = {key: [] for key, *_ in _STATISTICS}
+            for chart in reversed(months):
+                for key, series in chart.items():
+                    points[key] += [p for p in series if p[0] < hourly_start_ms]
+
+            day = hourly_start
+            while day <= latest:
+                for key, series in (await self._fetch_chart_points("DAY", day.isoformat())).items():
+                    points[key] += series
+                day += timedelta(days=1)
+
+            # Clear only after every request succeeded, so a failed run keeps the old data
+            get_instance(self.hass).async_clear_statistics(
+                [f"{DOMAIN}:{key}" for key, *_ in _STATISTICS]
+            )
+            for key, name, unit, unit_class in _STATISTICS:
+                await self._import_statistics(key, name, unit, unit_class, points[key], rebuild=True)
+            _LOGGER.info(
+                "Imported Innova Energie history: %d months daily, %d days hourly",
+                len(months), HISTORY_HOURLY_DAYS,
+            )
+            return True
+        except Exception as err:  # noqa: BLE001
+            _LOGGER.warning("Innova Energie history import failed: %s", err)
+            return False
+        finally:
+            self._history_running = False
+
     async def _import_statistics(
-        self, key: str, name: str, series: list[list], unit: str | None, unit_class: str | None
+        self,
+        key: str,
+        name: str,
+        unit: str | None,
+        unit_class: str | None,
+        series: list[list],
+        rebuild: bool = False,
     ) -> None:
-        """Write hourly usage as external statistics with their real timestamps.
+        """Write usage or cost points as external statistics with their real timestamps.
 
         The API lags ~1 day, so live sensor states land on the wrong day in the
         Energy dashboard. External statistics place each hour where it belongs.
-        shortcut: only the latest day is imported, days missed while HA was down
-        stay empty; backfill via chartdateranges minDate if that becomes a problem.
+        rebuild=True starts the running sum at zero (after the statistics were cleared).
         """
         statistic_id = f"{DOMAIN}:{key}"
         try:
-            last = await get_instance(self.hass).async_add_executor_job(
-                get_last_statistics, self.hass, 1, statistic_id, True, {"sum"}
-            )
-            last_row = last[statistic_id][0] if last else {}
+            last_row: dict[str, Any] = {}
+            if not rebuild:
+                last = await get_instance(self.hass).async_add_executor_job(
+                    get_last_statistics, self.hass, 1, statistic_id, True, {"sum"}
+                )
+                last_row = last[statistic_id][0] if last else {}
             stats = _build_statistics(
-                series, last_row.get("start") or 0.0, last_row.get("sum") or 0.0
+                series,
+                last_row.get("start") or 0.0,
+                last_row.get("sum") or 0.0,
+                stop_at_estimate=not rebuild,
             )
             if not stats:
                 return
@@ -423,8 +509,50 @@ def _safe_float(value: Any) -> float | None:
         return None
 
 
+def _slot_ts(period: str, index: int) -> int:
+    """Timestamp (ms, local wall clock encoded as UTC like the API) of slot `index` in a period.
+
+    MONTH periods (YYYY-MM) have one slot per day, DAY periods (YYYY-MM-DD) one per hour.
+    """
+    if len(period) == 7:
+        start = datetime.strptime(period, "%Y-%m").replace(tzinfo=UTC) + timedelta(days=index)
+    else:
+        start = datetime.strptime(period, "%Y-%m-%d").replace(tzinfo=UTC) + timedelta(hours=index)
+    return int(start.timestamp() * 1000)
+
+
+def _chart_points(usage: dict, cost: dict, period: str) -> dict[str, list[list]]:
+    """Map usagechart + costchart responses to {statistic key: [[ts_ms, value, is_estimate]]}.
+
+    Usage series carry [ts, value, is_estimate] entries; cost series are plain value lists
+    that align index-by-index with the usage slots, with estimates flagged in `labels`.
+    """
+    labels = cost.get("labels") or []
+    points: dict[str, list[list]] = {}
+    for kind in ("electricity", "gas"):
+        usage_series = (usage.get("series") or {}).get(kind) or []
+        usage_points = [
+            list(entry[:3]) + [False] * (3 - len(entry[:3]))
+            if isinstance(entry, (list, tuple))
+            else [_slot_ts(period, i), entry, False]
+            for i, entry in enumerate(usage_series)
+        ]
+        cost_values = ((cost.get("series") or {}).get(kind) or {}).get("total") or []
+        cost_points = []
+        for i, value in enumerate(cost_values):
+            label = labels[i] if i < len(labels) and isinstance(labels[i], dict) else {}
+            ts = usage_points[i][0] if i < len(usage_points) else _slot_ts(period, i)
+            estimate = bool(label.get("isEstimated")) or (
+                i < len(usage_points) and bool(usage_points[i][2])
+            )
+            cost_points.append([ts, value, estimate])
+        points[f"{kind}_consumption"] = usage_points
+        points[f"{kind}_cost"] = cost_points
+    return points
+
+
 def _build_statistics(
-    series: list[list], last_start: float, last_sum: float
+    series: list[list], last_start: float, last_sum: float, stop_at_estimate: bool = True
 ) -> list[StatisticData]:
     """Turn [[ts_ms, value, is_estimate], ...] into cumulative hourly rows after last_start.
 
@@ -440,7 +568,7 @@ def _build_statistics(
         start = dt_util.as_utc(dt_util.utc_from_timestamp(ts_ms / 1000).replace(tzinfo=tz))
         if start.timestamp() <= last_start or value is None:
             continue
-        if is_estimate:
+        if is_estimate and stop_at_estimate:
             break  # import later once the provider has the real value
         last_start = start.timestamp()
         total += float(value)

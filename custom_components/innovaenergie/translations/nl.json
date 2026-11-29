@@ -18,5 +18,11 @@
     "abort": {
       "already_configured": "Dit account is al geconfigureerd."
     }
+  },
+  "services": {
+    "import_history": {
+      "name": "Geschiedenis importeren",
+      "description": "Bouw de statistieken van het energiedashboard opnieuw op uit alle beschikbare Innova Energie-geschiedenis. Recente dagen worden per uur geïmporteerd, oudere maanden per dag."
+    }
   }
 }

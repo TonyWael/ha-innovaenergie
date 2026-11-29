@@ -18,5 +18,11 @@
     "abort": {
       "already_configured": "This account is already configured."
     }
+  },
+  "services": {
+    "import_history": {
+      "name": "Import history",
+      "description": "Rebuild the Energy dashboard statistics from all available Innova Energie history. Recent days are imported per hour, older months per day."
+    }
   }
 }
