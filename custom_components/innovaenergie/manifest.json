@@ -2,6 +2,7 @@
   "domain": "innovaenergie",
   "name": "Innova Energie",
   "after_dependencies": ["http"],
+  "dependencies": ["recorder"],
   "codeowners": ["@TonyWael"],
   "config_flow": true,
   "documentation": "https://github.com/TonyWael/ha-innovaenergie",
@@ -9,5 +10,5 @@
   "iot_class": "cloud_polling",
   "issue_tracker": "https://github.com/TonyWael/ha-innovaenergie/issues",
   "requirements": [],
-  "version": "1.0.0"
+  "version": "1.1.0"
 }

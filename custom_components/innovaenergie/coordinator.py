@@ -7,10 +7,23 @@ from typing import Any
 import aiohttp
 from urllib.parse import unquote
 
+from homeassistant.components.recorder import get_instance
+from homeassistant.components.recorder.models import (
+    StatisticData,
+    StatisticMeanType,
+    StatisticMetaData,
+)
+from homeassistant.components.recorder.statistics import (
+    async_add_external_statistics,
+    get_last_statistics,
+)
 from homeassistant.config_entries import ConfigEntry
+from homeassistant.const import UnitOfEnergy, UnitOfVolume
 from homeassistant.core import HomeAssistant
 from homeassistant.exceptions import ConfigEntryAuthFailed
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, UpdateFailed
+from homeassistant.util import dt as dt_util
+from homeassistant.util.unit_conversion import EnergyConverter, VolumeConverter
 
 from .const import BASE_URL, CONF_EAN_ELECTRICITY, CONF_EAN_GAS, DOMAIN, SCAN_INTERVAL_SECONDS
 
@@ -301,6 +314,15 @@ class InnovaEnergieCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         elec_series: list[list] = (usage.get("series") or {}).get("electricity") or []
         gas_series: list[list] = (usage.get("series") or {}).get("gas") or []
 
+        await self._import_statistics(
+            "electricity_consumption", "Innova Energie electricity consumption",
+            elec_series, UnitOfEnergy.KILO_WATT_HOUR, EnergyConverter.UNIT_CLASS,
+        )
+        await self._import_statistics(
+            "gas_consumption", "Innova Energie gas consumption",
+            gas_series, UnitOfVolume.CUBIC_METERS, VolumeConverter.UNIT_CLASS,
+        )
+
         return {
             "date": latest_date,
             # Daily totals from usage chart
@@ -336,6 +358,41 @@ class InnovaEnergieCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             "tariff_gas_eur_m3": _safe_float(gas_tariff_rates.get("tariffGas")),
         }
 
+    async def _import_statistics(
+        self, key: str, name: str, series: list[list], unit: str, unit_class: str
+    ) -> None:
+        """Write hourly usage as external statistics with their real timestamps.
+
+        The API lags ~1 day, so live sensor states land on the wrong day in the
+        Energy dashboard. External statistics place each hour where it belongs.
+        shortcut: only the latest day is imported, days missed while HA was down
+        stay empty; backfill via chartdateranges minDate if that becomes a problem.
+        """
+        statistic_id = f"{DOMAIN}:{key}"
+        try:
+            last = await get_instance(self.hass).async_add_executor_job(
+                get_last_statistics, self.hass, 1, statistic_id, True, {"sum"}
+            )
+            last_row = last[statistic_id][0] if last else {}
+            stats = _build_statistics(
+                series, last_row.get("start") or 0.0, last_row.get("sum") or 0.0
+            )
+            if not stats:
+                return
+            metadata = StatisticMetaData(
+                mean_type=StatisticMeanType.NONE,
+                has_sum=True,
+                name=name,
+                source=DOMAIN,
+                statistic_id=statistic_id,
+                unit_class=unit_class,
+                unit_of_measurement=unit,
+            )
+            async_add_external_statistics(self.hass, metadata, stats)
+            _LOGGER.debug("Imported %d hourly statistics for %s", len(stats), statistic_id)
+        except Exception as err:  # noqa: BLE001
+            _LOGGER.warning("Statistics import failed for %s (non-fatal): %s", statistic_id, err)
+
     async def _fetch_meter_reading(self, ean: str | None) -> float | None:
         """Return the latest meter position for the given EAN, or None."""
         if not ean:
@@ -356,6 +413,31 @@ def _safe_float(value: Any) -> float | None:
         return round(float(value), 4) if value is not None else None
     except (TypeError, ValueError):
         return None
+
+
+def _build_statistics(
+    series: list[list], last_start: float, last_sum: float
+) -> list[StatisticData]:
+    """Turn [[ts_ms, value, is_estimate], ...] into cumulative hourly rows after last_start.
+
+    The API encodes local wall-clock time as if it were UTC (period 2026-11-28 starts at
+    2026-11-28T00:00Z), so reinterpret each timestamp in HA's time zone.
+    shortcut: on the autumn DST day the repeated local hour is skipped, merge it if that matters.
+    """
+    stats: list[StatisticData] = []
+    total = last_sum
+    tz = dt_util.get_default_time_zone()
+    for entry in series:
+        ts_ms, value, is_estimate = (list(entry) + [None, None, False])[:3]
+        start = dt_util.as_utc(dt_util.utc_from_timestamp(ts_ms / 1000).replace(tzinfo=tz))
+        if start.timestamp() <= last_start or value is None:
+            continue
+        if is_estimate:
+            break  # import later once the provider has the real value
+        last_start = start.timestamp()
+        total += float(value)
+        stats.append(StatisticData(start=start, state=float(value), sum=total))
+    return stats
 
 
 def _last_nonzero(series: list[list]) -> float | None:
