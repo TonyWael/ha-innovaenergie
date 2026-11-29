@@ -314,14 +314,22 @@ class InnovaEnergieCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         elec_series: list[list] = (usage.get("series") or {}).get("electricity") or []
         gas_series: list[list] = (usage.get("series") or {}).get("gas") or []
 
-        await self._import_statistics(
-            "electricity_consumption", "Innova Energie electricity consumption",
-            elec_series, UnitOfEnergy.KILO_WATT_HOUR, EnergyConverter.UNIT_CLASS,
-        )
-        await self._import_statistics(
-            "gas_consumption", "Innova Energie gas consumption",
-            gas_series, UnitOfVolume.CUBIC_METERS, VolumeConverter.UNIT_CLASS,
-        )
+        cost_series = cost.get("series") or {}
+        for kind, series, unit, unit_class in (
+            ("electricity", elec_series, UnitOfEnergy.KILO_WATT_HOUR, EnergyConverter.UNIT_CLASS),
+            ("gas", gas_series, UnitOfVolume.CUBIC_METERS, VolumeConverter.UNIT_CLASS),
+        ):
+            await self._import_statistics(
+                f"{kind}_consumption", f"Innova Energie {kind} consumption",
+                series, unit, unit_class,
+            )
+            # Hourly costs have no timestamps; they align index-by-index with the usage series
+            hourly_cost = (cost_series.get(kind) or {}).get("total") or []
+            await self._import_statistics(
+                f"{kind}_cost", f"Innova Energie {kind} cost",
+                [[entry[0], value, *entry[2:]] for entry, value in zip(series, hourly_cost)],
+                None, None,
+            )
 
         return {
             "date": latest_date,
@@ -359,7 +367,7 @@ class InnovaEnergieCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         }
 
     async def _import_statistics(
-        self, key: str, name: str, series: list[list], unit: str, unit_class: str
+        self, key: str, name: str, series: list[list], unit: str | None, unit_class: str | None
     ) -> None:
         """Write hourly usage as external statistics with their real timestamps.
 
