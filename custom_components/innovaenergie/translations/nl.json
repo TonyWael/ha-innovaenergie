@@ -11,7 +11,7 @@
       }
     },
     "error": {
-      "cannot_connect": "Kan geen verbinding maken met Innova Energie. Controleer uw internetverbinding.",
+      "cannot_connect": "Inloggen bij Innova Energie is mislukt. Bekijk het Home Assistant-logboek voor details.",
       "invalid_auth": "Ongeldige gebruikersnaam of wachtwoord.",
       "unknown": "Er heeft zich een onverwachte fout voorgedaan."
     },

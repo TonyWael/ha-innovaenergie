@@ -11,7 +11,7 @@
       }
     },
     "error": {
-      "cannot_connect": "Unable to connect to Innova Energie. Check your internet connection.",
+      "cannot_connect": "Could not sign in to Innova Energie. See the Home Assistant log for details.",
       "invalid_auth": "Invalid username or password.",
       "unknown": "An unexpected error occurred."
     },

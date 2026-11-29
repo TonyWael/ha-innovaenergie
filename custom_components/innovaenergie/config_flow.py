@@ -71,7 +71,9 @@ class InnovaEnergieConfigFlow(ConfigFlow, domain=DOMAIN):
 
     async def _try_login(self, username: str, password: str) -> tuple[str, str]:
         """Return (organization_uuid, cluster_id) on success."""
-        session = aiohttp.ClientSession(cookie_jar=aiohttp.CookieJar())
+        session = aiohttp.ClientSession(
+            cookie_jar=aiohttp.CookieJar(), timeout=aiohttp.ClientTimeout(total=60)
+        )
         try:
             from .coordinator import BASE_URL, _UA
 
@@ -110,9 +112,11 @@ class InnovaEnergieConfigFlow(ConfigFlow, domain=DOMAIN):
                 json={"username": username},
                 headers=base_headers,
             ) as resp:
+                body = await resp.text()
+                # Logged because the body may name a login method this flow does not support
+                _LOGGER.debug("Prelogin status=%s body=%s", resp.status, body[:500])
                 if resp.status not in (200, 204):
-                    body = await resp.text()
-                    _LOGGER.error("Prelogin failed status=%s body=%s", resp.status, body)
+                    _LOGGER.error("Prelogin failed status=%s body=%s", resp.status, body[:500])
                     raise InvalidAuth
 
             # Refresh XSRF after prelogin
@@ -146,21 +150,30 @@ class InnovaEnergieConfigFlow(ConfigFlow, domain=DOMAIN):
 
             # Fall back to /auth/user if login response had no organizations
             if not organizations:
+                _LOGGER.debug(
+                    "Login response has no organizations; keys=%s user keys=%s",
+                    list(payload), list(payload.get("user") or {}),
+                )
                 cookies = session.cookie_jar.filter_cookies(BASE_URL)
                 xsrf = cookies.get("XSRF-TOKEN")
                 async with session.get(
                     f"{BASE_URL}/auth/user",
                     headers={
                         "Accept": "application/json",
-                        "X-XSRF-TOKEN": xsrf.value if xsrf else "",
+                        "X-XSRF-TOKEN": unquote(xsrf.value) if xsrf else "",
                         "User-Agent": _UA,
                     },
                 ) as resp:
+                    _LOGGER.debug("/auth/user status=%s", resp.status)
                     if resp.status == 200:
                         user_data = await resp.json()
                         organizations = user_data.get("organizations", [])
 
             if not organizations:
+                _LOGGER.error(
+                    "Login succeeded but no organizations were found; login response keys=%s",
+                    list(payload),
+                )
                 raise CannotConnect
 
             org = organizations[0]
@@ -171,12 +184,18 @@ class InnovaEnergieConfigFlow(ConfigFlow, domain=DOMAIN):
                 clusters[0] if clusters else None,
             )
             if not active:
+                _LOGGER.error(
+                    "Login succeeded but the account has no clusters; %d organizations, "
+                    "organization keys=%s",
+                    len(organizations), list(org),
+                )
                 raise CannotConnect
 
             cluster_id = active.get("cluster") or active.get("id", "")
             return org_uuid, cluster_id
 
         except (aiohttp.ClientError, TimeoutError) as err:
+            _LOGGER.error("Could not reach Innova Energie: %s: %s", type(err).__name__, err)
             raise CannotConnect from err
         finally:
             await session.close()
