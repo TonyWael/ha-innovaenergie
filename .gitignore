@@ -2,3 +2,6 @@ __pycache__/
 *.pyc
 *.pyo
 .DS_Store
+
+# Local development notes (contain host details)
+CLAUDE.md

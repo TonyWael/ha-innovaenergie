@@ -41,7 +41,7 @@ All sensors include a `data_date` attribute indicating which date the data is so
 
 ## Requirements
 
-- Home Assistant 2023.4 or newer
+- Home Assistant 2025.11 or newer
 - An active [Innova Energie](https://www.innovaenergie.nl) account with access to [mijn.innovaenergie.nl](https://mijn.innovaenergie.nl)
 - Your Innova Energie **username** (this may be a numeric customer number, not necessarily an email address) and **password**
 
@@ -81,17 +81,35 @@ The integration will automatically discover your electricity and gas contracts, 
 
 ## Energy Dashboard
 
-The meter position sensors are compatible with Home Assistant's built-in **Energy Dashboard**:
+The integration imports hourly usage and costs into Home Assistant's long-term statistics for the built-in **Energy Dashboard**. Each hour is placed at its real time, even though Innova Energie publishes data about one day late.
 
-- **Electricity grid consumption:** use `Electricity meter position`
-- **Gas consumption:** use `Gas meter position`
-- **Cost tracking:** use `Electricity high tariff` / `Electricity low tariff` / `Gas tariff` as "current price" entities, or enter a static price
+| Statistic | Unit | Use in the Energy Dashboard |
+|-----------|------|-----------------------------|
+| `innovaenergie:electricity_consumption` | kWh | Grid consumption |
+| `innovaenergie:electricity_cost` | EUR | Cost of grid consumption |
+| `innovaenergie:gas_consumption` | m³ | Gas consumption |
+| `innovaenergie:gas_cost` | EUR | Cost of gas consumption |
+
+Costs are Innova Energie's actual hourly costs, including fixed costs and tax discounts.
 
 To configure:
-1. Go to **Settings → Dashboards → Energy** (or click **Energy** in the sidebar)
-2. Under **Electricity grid**, click **Add grid connection** and select **Electricity meter position**
-3. For cost tracking, select **Use an entity with current price** and choose the appropriate tariff sensor
-4. Under **Gas consumption**, add **Gas meter position** and set the gas tariff sensor as the price entity
+1. Go to **Settings → Dashboards → Energy**.
+2. Under **Electricity grid**, add a grid connection and select **Innova Energie electricity consumption**.
+3. For costs, choose **Use an entity tracking the total costs** and select **Innova Energie electricity cost**.
+4. Under **Gas consumption**, select **Innova Energie gas consumption**, and select **Innova Energie gas cost** for costs.
+
+Do not use the sensors (for example `Electricity meter position` or `Electricity supply`) in the Energy Dashboard. Meter positions are occasional readings, and the daily sensors reset every day, so the dashboard would show no usage.
+
+### History
+
+On first setup, the integration imports all available history in the background, which takes a few minutes:
+
+- **Last 60 days:** one value per hour.
+- **Older months:** one value per day. Day views of these dates show the whole day in one bar at midnight. Week, month, and year views are correct.
+
+To run the import again, use the **Innova Energie: Import history** action (`innovaenergie.import_history`) in **Developer Tools → Actions**. It clears the Innova Energie statistics and rebuilds them.
+
+Return to grid (solar) is not imported yet, because the hourly data has no separate return values.
 
 ---
 
