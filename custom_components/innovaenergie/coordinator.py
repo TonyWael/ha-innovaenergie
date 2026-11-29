@@ -77,6 +77,7 @@ class InnovaEnergieCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         if self._session is None or self._session.closed:
             self._session = aiohttp.ClientSession(
                 cookie_jar=aiohttp.CookieJar(),
+                timeout=aiohttp.ClientTimeout(total=60),
                 headers={"User-Agent": _UA},
             )
         return self._session
@@ -360,18 +361,18 @@ class InnovaEnergieCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             "tariff_gas_eur_m3": _safe_float(gas_tariff_rates.get("tariffGas")),
         }
 
-    async def _fetch_latest_date(self) -> str:
-        """Return the latest complete day with data (YYYY-MM-DD); the API lags ~1 day."""
+    async def _fetch_date_range(self) -> tuple[str | None, str]:
+        """Return (earliest, latest) days with data (YYYY-MM-DD); the API lags ~1 day."""
         date_ranges = await self._get_with_reauth("/dashboard/chartdateranges/v2")
-        latest_date: str = (
-            date_ranges.get("USAGE", {})
-            .get("ELECTRICITY", {})
-            .get("DAY", {})
-            .get("maxDate", "")
-        )
+        _LOGGER.debug("chartdateranges=%s", date_ranges)
+        day_range = date_ranges.get("USAGE", {}).get("ELECTRICITY", {}).get("DAY", {})
+        latest_date: str = day_range.get("maxDate", "")
         if not latest_date:
             raise UpdateFailed("Could not determine latest available data date")
-        return latest_date
+        return (day_range.get("minDate") or None), latest_date
+
+    async def _fetch_latest_date(self) -> str:
+        return (await self._fetch_date_range())[1]
 
     async def _fetch_chart_points(self, frequency: str, period: str) -> dict[str, list[list]]:
         usage = await self._get_with_reauth(
@@ -395,21 +396,36 @@ class InnovaEnergieCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             return False
         self._history_running = True
         try:
-            latest = date.fromisoformat(await self._fetch_latest_date())
+            earliest_str, latest_str = await self._fetch_date_range()
+            latest = date.fromisoformat(latest_str)
+            earliest = date.fromisoformat(earliest_str[:10]) if earliest_str else None
             hourly_start = latest - timedelta(days=HISTORY_HOURLY_DAYS - 1)
+            if earliest and earliest > hourly_start:
+                hourly_start = earliest
             hourly_start_ms = _slot_ts(hourly_start.isoformat(), 0)
+            _LOGGER.info(
+                "Importing Innova Energie history from %s to %s (hourly from %s)",
+                earliest or "first month without usage", latest, hourly_start,
+            )
 
-            # Walk back month by month until a month has no usage (before the contract)
+            # Walk back month by month to the earliest date, or, if the API does not
+            # report one, until a month has no usage (before the contract)
             months: list[dict[str, list[list]]] = []
             month = hourly_start.replace(day=1)
             for _ in range(HISTORY_MAX_MONTHS):
+                if earliest and month < earliest.replace(day=1):
+                    break
                 try:
                     chart = await self._fetch_chart_points("MONTH", month.strftime("%Y-%m"))
-                except (UpdateFailed, aiohttp.ClientError) as err:
+                except (UpdateFailed, aiohttp.ClientError, TimeoutError) as err:
                     _LOGGER.debug("History stops before %s: %s", month, err)
                     break
-                if not any(p[1] for key in ("electricity_consumption", "gas_consumption")
-                           for p in chart[key]):
+                usage_total = sum(
+                    p[1] or 0 for key in ("electricity_consumption", "gas_consumption")
+                    for p in chart[key]
+                )
+                _LOGGER.debug("History month %s: usage total %.3f", month, usage_total)
+                if not earliest and not usage_total:
                     break
                 months.append(chart)
                 month = (month - timedelta(days=1)).replace(day=1)
@@ -423,6 +439,8 @@ class InnovaEnergieCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             while day <= latest:
                 for key, series in (await self._fetch_chart_points("DAY", day.isoformat())).items():
                     points[key] += series
+                if day.day == 1:
+                    _LOGGER.debug("History hourly import reached %s", day)
                 day += timedelta(days=1)
 
             # Clear only after every request succeeded, so a failed run keeps the old data
